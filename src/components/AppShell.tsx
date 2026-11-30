@@ -76,6 +76,11 @@ const pageDetails: Record<Page, { eyebrow: string; title: string; subtitle: stri
     title: 'Báo cáo phân tích',
     subtitle: 'Uptime, thời gian phản hồi và thống kê theo từng website.',
   },
+  logs: {
+    eyebrow: 'GIÁM SÁT LOG',
+    title: 'Nhật ký Log',
+    subtitle: 'Tra cứu Log hệ thống và ứng dụng từ các Agent đã đăng ký.',
+  },
   users: {
     eyebrow: 'QUẢN TRỊ HỆ THỐNG',
     title: 'Quản lý tài khoản',

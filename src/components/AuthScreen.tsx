@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { AlertTriangle, HeartPulse, LogIn, UserPlus, X } from 'lucide-react';
 import { api } from '../api';
 import type { Account } from '../types/monitor';
+import policyDocument from '../assets/DIEU-KHOAN-VA-CHINH-SACH.md?raw';
+import policyDocumentEnglish from '../assets/TERMS-AND-PRIVACY.en.md?raw';
 import ForgotPasswordForm from './ForgotPasswordForm';
 import { LanguageToggle, useLanguage } from '../i18n';
 
@@ -10,7 +12,7 @@ type PolicySection = 'terms' | 'privacy';
 
 // Màn hình đăng nhập và đăng ký tài khoản qua backend.
 export default function AuthScreen({ onAuthenticated }: { onAuthenticated: (account: Account) => void }) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [mode, setMode] = useState<AuthMode>('login');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
@@ -23,33 +25,21 @@ export default function AuthScreen({ onAuthenticated }: { onAuthenticated: (acco
   const [activePolicy, setActivePolicy] = useState<PolicySection | null>(null);
   const [policyContent, setPolicyContent] = useState('');
   const [policyError, setPolicyError] = useState('');
-  const [policyLoading, setPolicyLoading] = useState(false);
 
   useEffect(() => {
     if (!activePolicy) return;
-    let active = true;
-    const heading = activePolicy === 'terms' ? 'Điều khoản dịch vụ' : 'Chính sách bảo mật';
+    const heading = language === 'en'
+      ? activePolicy === 'terms' ? 'Terms of Service' : 'Privacy Policy'
+      : activePolicy === 'terms' ? 'Điều khoản dịch vụ' : 'Chính sách bảo mật';
 
-    setPolicyLoading(true);
-    setPolicyContent('');
-    setPolicyError('');
-    fetch('/DIEU-KHOAN-VA-CHINH-SACH.md', { cache: 'no-cache' })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`Không thể tải nội dung (HTTP ${response.status}).`);
-        return response.text();
-      })
-      .then((document) => {
-        if (active) setPolicyContent(extractPolicySection(document, heading));
-      })
-      .catch((reason: unknown) => {
-        if (active) setPolicyError(reason instanceof Error ? reason.message : 'Không thể tải nội dung.');
-      })
-      .finally(() => {
-        if (active) setPolicyLoading(false);
-      });
-
-    return () => { active = false; };
-  }, [activePolicy]);
+    try {
+      setPolicyContent(extractPolicySection(language === 'en' ? policyDocumentEnglish : policyDocument, heading));
+      setPolicyError('');
+    } catch (reason) {
+      setPolicyContent('');
+      setPolicyError(reason instanceof Error ? reason.message : 'Không thể tải nội dung.');
+    }
+  }, [activePolicy, language]);
 
   useEffect(() => {
     if (!activePolicy) return;
@@ -184,10 +174,9 @@ export default function AuthScreen({ onAuthenticated }: { onAuthenticated: (acco
               </button>
             </header>
             <div className={tw('policy-content')} aria-live="polite">
-              {policyLoading ? <p>{t('Đang tải nội dung…')}</p> :
-                policyError ? <p role="alert">{t(policyError)}</p> :
-                  policyContent ? <div className={tw('policy-text')}>{policyContent}</div> :
-                    <p>{t('Chưa có nội dung. Hãy điền phần này trong file')} <code>public/DIEU-KHOAN-VA-CHINH-SACH.md</code>.</p>}
+              {policyError ? <p role="alert">{t(policyError)}</p> :
+                policyContent ? <div className={tw('policy-text')}>{policyContent}</div> :
+                  <p>{t('Chưa có nội dung. Hãy điền phần này trong file')} <code>src/assets/DIEU-KHOAN-VA-CHINH-SACH.md</code>.</p>}
             </div>
           </section>
         </div>

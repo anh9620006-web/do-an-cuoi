@@ -5,6 +5,7 @@ import {
   type LucideIcon,
   LayoutDashboard,
   MonitorCheck,
+  ScrollText,
   Users,
 } from 'lucide-react';
 import { api } from './api';
@@ -14,7 +15,7 @@ import AuthScreen from './components/AuthScreen';
 import { DeleteMonitorDialog, HistoryDialog, MonitorDialog } from './components/monitor-management';
 import PageContent from './views/PageContent';
 import type { Page, TimeRange } from './types/app';
-import type { Account, ApiHealth, Incident, Monitor, MonitorInput, Report, UserRole } from './types/monitor';
+import type { Account, ApiHealth, CreateAgentInput, CreatedMonitoringAgent, Incident, Monitor, MonitorInput, Report, UserRole } from './types/monitor';
 import type { OutageSelection } from './components/charts';
 import { formatMs, statusLabel } from './utils/format';
 import { emptyReport } from './utils/report';
@@ -204,6 +205,19 @@ export default function App() {
     }
   }
 
+  async function createMonitoringAgent(input: CreateAgentInput): Promise<CreatedMonitoringAgent> {
+    setSaving(true);
+    setActionError('');
+    try {
+      return await api.createAgent(input);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Không thể thêm máy LAN.');
+      throw error;
+    } finally {
+      setSaving(false);
+    }
+  }
+
   // Bật hoặc tạm dừng giám sát website.
   async function toggleMonitor(monitor: Monitor) {
     try {
@@ -366,6 +380,7 @@ export default function App() {
     { id: 'reports', label: 'Báo cáo', icon: BarChart3 },
   ];
   if (currentUser?.role === 'admin') {
+    navigation.push({ id: 'logs', label: 'Nhật ký Log', icon: ScrollText });
     navigation.push({ id: 'users', label: 'Quản lý tài khoản', icon: Users });
   }
   const enabledMonitorIds = new Set(monitors.filter((monitor) => monitor.enabled).map((monitor) => monitor.id));
@@ -430,6 +445,7 @@ export default function App() {
               error={actionError}
               onClose={() => { setDialogOpen(false); setEditingMonitor(null); }}
               onSave={(input) => void saveMonitor(input)}
+              onCreateAgent={createMonitoringAgent}
             />
           )}
           {deleteMonitorTarget && (

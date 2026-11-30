@@ -15,12 +15,29 @@ import { canViewMonitor, isAdmin, visibleMonitors } from './authorization.js';
 import { getAcceptedRecipients, getPendingRecipients } from './email-delivery.js';
 import { assertMonitorRedirectAllowed, isAllowedLocalIPv4, isLocalMonitorUrl } from './monitor-url-policy.js';
 import { isMonitorAlertEnabled } from './notification-policy.js';
+import {
+  createAgentToken,
+  getAgentStatus,
+  hashAgentToken,
+  validateAgentMetrics,
+  validateAgentUpdate,
+} from './monitoring-agent.js';
+import { compareLogsByReceivedAtDescending, logReceivedAtSort } from './log-ordering.js';
 import { buildSmtpTransportOptions } from './smtp-config.js';
+import { startLogReceiver } from './log-receiver.js';
+import { createTokenServiceFromEnv } from './token-service.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const memory = { monitors: [], checks: [], incidents: [] };
+const memory = {
+  monitors: [],
+  checks: [],
+  incidents: [],
+  agents: [],
+  agentMetrics: [],
+  logs: [],
+};
 let storageMode = 'memory';
 let mailer;
 const activeChecks = new Map();
@@ -63,9 +80,51 @@ const incidentSchema = new mongoose.Schema({
   diagnosis: { type: mongoose.Schema.Types.Mixed, default: null },
 });
 
+const monitoringAgentSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true, maxlength: 80 },
+  agentId: { type: String, required: true, unique: true, index: true, maxlength: 128 },
+  monitorId: { type: String, default: '' },
+  tokenHash: { type: String, required: true, unique: true, select: false },
+  logTokenHash: { type: String, default: '', select: false },
+  authVersion: { type: Number, default: 0 },
+  intervalSeconds: { type: Number, default: 30, min: 15, max: 300 },
+  logMonitoringEnabled: { type: Boolean, default: false },
+  lastSeenAt: { type: Date, default: null },
+  hostname: { type: String, default: '', maxlength: 253 },
+  version: { type: String, default: '', maxlength: 64 },
+  isActive: { type: Boolean, default: true },
+}, { timestamps: true });
+
+const agentMetricSchema = new mongoose.Schema({
+  agentId: { type: String, required: true, index: true },
+  sampledAt: { type: Date, required: true, index: true, expires: 2592000 },
+  metrics: { type: mongoose.Schema.Types.Mixed, required: true },
+});
+agentMetricSchema.index({ agentId: 1, sampledAt: -1 });
+
+const logEventSchema = new mongoose.Schema({
+  eventId: { type: String, required: true, unique: true, maxlength: 128 },
+  agentId: { type: String, required: true, index: true, maxlength: 128 },
+  hostname: { type: String, default: '', maxlength: 253 },
+  timestamp: { type: Date, required: true },
+  receivedAt: { type: Date, required: true, default: Date.now },
+  source: { type: String, enum: ['system', 'application'], required: true, index: true },
+  level: { type: String, enum: ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'], required: true, index: true },
+  service: { type: String, default: '', maxlength: 128 },
+  message: { type: String, required: true, maxlength: 64 * 1024 },
+  rawData: { type: mongoose.Schema.Types.Mixed, default: null },
+}, { timestamps: true });
+logEventSchema.index({ agentId: 1, timestamp: -1 });
+logEventSchema.index({ receivedAt: -1 });
+logEventSchema.index({ agentId: 1, receivedAt: -1 });
+logEventSchema.index({ timestamp: 1 }, { expireAfterSeconds: Number(process.env.LOG_RETENTION_DAYS || 30) * 24 * 60 * 60 });
+
 const Monitor = mongoose.model('Monitor', monitorSchema);
 const Check = mongoose.model('Check', checkSchema);
 const Incident = mongoose.model('Incident', incidentSchema);
+const MonitoringAgent = mongoose.model('MonitoringAgent', monitoringAgentSchema);
+const AgentMetric = mongoose.model('AgentMetric', agentMetricSchema);
+const LogEvent = mongoose.model('LogEvent', logEventSchema);
 
 async function releaseUserMonitors(userId) {
   if (storageMode === 'mongodb') {
@@ -81,6 +140,240 @@ const serialize = (value) => {
   const record = value?.toObject ? value.toObject() : value;
   return record ? { ...record, id: String(record._id ?? record.id), _id: undefined, __v: undefined } : null;
 };
+
+function serializeAgent(value) {
+  const record = value?.toObject ? value.toObject() : value;
+  if (!record) return null;
+  const { tokenHash: _tokenHash, logTokenHash: _logTokenHash, _id, __v, ...agent } = record;
+  return { ...agent, id: String(_id ?? record.id) };
+}
+
+async function listAgents() {
+  return storageMode === 'mongodb'
+    ? (await MonitoringAgent.find().sort({ createdAt: -1 })).map(serializeAgent)
+    : [...memory.agents].sort((a, b) => b.createdAt - a.createdAt).map(serializeAgent);
+}
+
+async function getAgent(id) {
+  if (storageMode === 'mongodb') {
+    if (!mongoose.isValidObjectId(id)) return null;
+    return serializeAgent(await MonitoringAgent.findById(id));
+  }
+  return serializeAgent(memory.agents.find((agent) => agent.id === id));
+}
+
+async function createAgent(data) {
+  if (storageMode === 'mongodb') return serializeAgent(await MonitoringAgent.create(data));
+  const now = new Date();
+  const agent = {
+    ...data,
+    id: crypto.randomUUID(),
+    lastSeenAt: null,
+    isActive: true,
+    createdAt: now,
+    updatedAt: now,
+  };
+  memory.agents.push(agent);
+  return serializeAgent(agent);
+}
+
+async function updateAgent(id, changes) {
+  if (storageMode === 'mongodb') {
+    if (!mongoose.isValidObjectId(id)) return null;
+    return serializeAgent(await MonitoringAgent.findByIdAndUpdate(id, changes, {
+      new: true,
+      runValidators: true,
+    }));
+  }
+  const agent = memory.agents.find((item) => item.id === id);
+  if (!agent) return null;
+  Object.assign(agent, changes, { updatedAt: new Date() });
+  return serializeAgent(agent);
+}
+
+async function agentIdInUse(agentId, exceptId) {
+  if (storageMode === 'mongodb') {
+    return Boolean(await MonitoringAgent.exists({ agentId, _id: { $ne: exceptId } }));
+  }
+  return memory.agents.some((agent) => agent.id !== exceptId && agent.agentId === agentId);
+}
+
+async function migrateAgentIdentityData(previousAgentId, agentId) {
+  if (storageMode === 'mongodb') {
+    await Promise.all([
+      LogEvent.updateMany({ agentId: previousAgentId }, { $set: { agentId } }),
+      AgentMetric.updateMany({ agentId: previousAgentId }, { $set: { agentId } }),
+    ]);
+    return;
+  }
+  for (const log of memory.logs) {
+    if (log.agentId === previousAgentId) log.agentId = agentId;
+  }
+  for (const metric of memory.agentMetrics) {
+    if (metric.agentId === previousAgentId) metric.agentId = agentId;
+  }
+}
+
+async function removeAgent(id) {
+  if (storageMode === 'mongodb') {
+    if (!mongoose.isValidObjectId(id)) return false;
+    const deleted = await MonitoringAgent.findByIdAndDelete(id);
+    if (!deleted) return false;
+    await AgentMetric.deleteMany({ agentId: id });
+    return true;
+  }
+  const exists = memory.agents.some((agent) => agent.id === id);
+  memory.agents = memory.agents.filter((agent) => agent.id !== id);
+  memory.agentMetrics = memory.agentMetrics.filter((metric) => metric.agentId !== id);
+  return exists;
+}
+
+async function findAgentCredential(agentId, token, agentType) {
+  const tokenHash = hashAgentToken(token);
+  if (storageMode === 'mongodb') {
+    const credentialField = agentType === 'monitoring-agent' ? 'tokenHash' : 'logTokenHash';
+    const identity = { isActive: true };
+    const credential = {
+      $or: [
+        { [credentialField]: tokenHash },
+        ...(agentType === 'log-agent'
+          ? [{ logTokenHash: '' }, { logTokenHash: { $exists: false } }]
+          : []),
+      ],
+    };
+    let agent = await MonitoringAgent.findOne({
+      $and: [{ agentId }, identity, credential],
+    }).select('+tokenHash +logTokenHash');
+    if (!agent && mongoose.isValidObjectId(agentId)) {
+      agent = await MonitoringAgent.findOne({
+        $and: [{ _id: agentId }, identity, credential],
+      }).select('+tokenHash +logTokenHash');
+    }
+    if (!agent) return null;
+    if (agentType === 'log-agent' && agent.logTokenHash && agent.logTokenHash !== tokenHash) return null;
+    if (agentType === 'log-agent' && !agent.logTokenHash && agent.tokenHash !== tokenHash) return null;
+    return serializeAgent(agent);
+  }
+  const agent = memory.agents.find((item) => {
+    if ((item.agentId !== agentId && item.id !== agentId) || !item.isActive) return false;
+    if (agentType === 'monitoring-agent') return item.tokenHash === tokenHash;
+    return item.logTokenHash ? item.logTokenHash === tokenHash : item.tokenHash === tokenHash;
+  });
+  return agent ? serializeAgent(agent) : null;
+}
+
+async function updateAgentLastSeen(id, lastSeenAt) {
+  if (storageMode === 'mongodb') {
+    await MonitoringAgent.updateOne({ _id: id }, { $set: { lastSeenAt } });
+    return;
+  }
+  const agent = memory.agents.find((item) => item.id === id);
+  if (agent) agent.lastSeenAt = lastSeenAt;
+}
+
+async function saveAgentMetric(agentId, metric) {
+  const record = { agentId, sampledAt: metric.sampledAt, metrics: metric };
+  if (storageMode === 'mongodb') return AgentMetric.create(record);
+  memory.agentMetrics.push({ ...record, id: crypto.randomUUID() });
+  const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  memory.agentMetrics = memory.agentMetrics.filter((item) => new Date(item.sampledAt).getTime() >= cutoff);
+  if (memory.agentMetrics.length > 10000) memory.agentMetrics.splice(0, memory.agentMetrics.length - 10000);
+  return record;
+}
+
+async function agentMetricsFor(agentId, since) {
+  if (storageMode === 'mongodb') {
+    return AgentMetric.find({ agentId, sampledAt: { $gte: since } })
+      .sort({ sampledAt: -1 })
+      .limit(10000)
+      .lean();
+  }
+  return memory.agentMetrics
+    .filter((metric) => metric.agentId === agentId && new Date(metric.sampledAt).getTime() >= since.getTime())
+    .sort((a, b) => new Date(b.sampledAt).getTime() - new Date(a.sampledAt).getTime())
+    .slice(0, 10000);
+}
+
+async function findTcpAgent(agentId, token) {
+  try {
+    const claims = auth.tokenService.verifyAccessToken(token, { tokenAudience: 'log-agent' });
+    if (claims.agent_type !== 'log-agent' || claims.agent_id !== agentId) return null;
+    const agent = await getAgent(claims.sub);
+    if (!agent?.isActive || agent.agentId !== agentId ||
+      (agent.authVersion ?? 0) !== (claims.token_version ?? 0)) return null;
+    return agent;
+  } catch (error) {
+    if (!['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError'].includes(error.name)) throw error;
+  }
+
+  const tokenHash = hashAgentToken(token);
+  if (storageMode === 'mongodb') {
+    const agent = await MonitoringAgent.findOne({
+      agentId,
+      tokenHash,
+      $or: [{ logTokenHash: '' }, { logTokenHash: { $exists: false } }],
+      isActive: true,
+    }).select('+tokenHash +logTokenHash');
+    return serializeAgent(agent);
+  }
+  const agent = memory.agents.find((item) => item.agentId === agentId &&
+    item.tokenHash === tokenHash && !item.logTokenHash && item.isActive);
+  return agent ? serializeAgent(agent) : null;
+}
+
+async function saveTcpLog(agent, event) {
+  if (agent.logMonitoringEnabled !== true) return false;
+  const allowedLevels = new Set(['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']);
+  const allowedSources = new Set(['system', 'application']);
+  if (typeof event.event_id !== 'string' || event.event_id.length > 128 ||
+    typeof event.message !== 'string' || event.message.length > 64 * 1024 ||
+    !allowedLevels.has(String(event.level).toUpperCase()) ||
+    !allowedSources.has(String(event.source).toLowerCase())) {
+    throw new Error('Log event không hợp lệ.');
+  }
+  const timestamp = new Date(event.timestamp);
+  if (!Number.isFinite(timestamp.getTime())) throw new Error('Timestamp log không hợp lệ.');
+
+  const record = {
+    eventId: event.event_id,
+    agentId: agent.agentId,
+    hostname: typeof event.hostname === 'string' ? event.hostname.slice(0, 253) : '',
+    timestamp,
+    receivedAt: new Date(),
+    source: String(event.source).toLowerCase(),
+    level: String(event.level).toUpperCase(),
+    service: typeof event.service === 'string' ? event.service.slice(0, 128) : '',
+    message: event.message,
+    rawData: event.raw_data && typeof event.raw_data === 'object' ? event.raw_data : null,
+  };
+
+  if (storageMode === 'mongodb') {
+    try {
+      await LogEvent.create(record);
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+    }
+  } else {
+    if (!memory.logs.some((item) => item.eventId === record.eventId)) {
+      memory.logs.push({ ...record, id: crypto.randomUUID() });
+      if (memory.logs.length > 10000) memory.logs.splice(0, memory.logs.length - 10000);
+    }
+  }
+  await updateAgentLastSeen(agent.id, record.receivedAt);
+  if (typeof agent.hostname !== 'undefined') {
+    await mongooseUpdateAgentFields(agent.id, {
+      hostname: record.hostname,
+      lastSeenAt: record.receivedAt,
+    });
+  }
+  return true;
+}
+
+async function mongooseUpdateAgentFields(id, changes) {
+  if (storageMode !== 'mongodb') return;
+  await MonitoringAgent.updateOne({ _id: id }, { $set: changes });
+}
+
 
 function isPrivateAddress(address) {
   const normalized = address.toLowerCase();
@@ -197,13 +490,20 @@ async function deleteMonitor(id) {
       if (!mongoose.isValidObjectId(id)) return false;
       const deleted = await Monitor.findByIdAndDelete(id);
       if (!deleted) return false;
-      await Promise.all([Check.deleteMany({ monitorId: id }), Incident.deleteMany({ monitorId: id })]);
+      await Promise.all([
+        Check.deleteMany({ monitorId: id }),
+        Incident.deleteMany({ monitorId: id }),
+        MonitoringAgent.updateMany({ monitorId: id }, { $set: { monitorId: '' } }),
+      ]);
       return true;
     }
     const existing = memory.monitors.length;
     memory.monitors = memory.monitors.filter((item) => item.id !== id);
     memory.checks = memory.checks.filter((item) => item.monitorId !== id);
     memory.incidents = memory.incidents.filter((item) => item.monitorId !== id);
+    for (const agent of memory.agents) {
+      if (agent.monitorId === id) agent.monitorId = '';
+    }
     return memory.monitors.length !== existing;
   } finally {
     deletingMonitors.delete(id);
@@ -580,6 +880,7 @@ async function performCheck(id) {
   }
 }
 
+
 async function retryOpenIncidentAlerts() {
   const openIncidents = storageMode === 'mongodb'
     ? (await Incident.find({ status: 'OPEN' }).select('monitorId')).map((incident) => incident.monitorId)
@@ -607,6 +908,7 @@ const auth = createAuthRouter({
   isMongoConnected: () => storageMode === 'mongodb',
   onUserDeleted: releaseUserMonitors,
   getMailer: () => mailer,
+  tokenService: createTokenServiceFromEnv(),
 });
 app.use('/api/auth', auth.router);
 
@@ -619,7 +921,374 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.post('/api/agent/auth', async (req, res, next) => {
+  try {
+    const agentId = typeof req.body?.agent_id === 'string' ? req.body.agent_id.trim() : '';
+    const credential = typeof req.body?.token === 'string' ? req.body.token : '';
+    const agentType = req.body?.agent_type;
+    if (!agentId || agentId.length > 128 || !['monitoring-agent', 'log-agent'].includes(agentType) ||
+      !/^[a-f0-9]{64}$/i.test(credential)) {
+      return res.status(401).json({ error: 'Thông tin xác thực Agent không hợp lệ.' });
+    }
+    const agent = await findAgentCredential(agentId, credential, agentType);
+    if (!agent?.isActive) {
+      return res.status(401).json({ error: 'Thông tin xác thực Agent không hợp lệ.' });
+    }
+    res.json({
+      access_token: auth.issueAgentAccessToken(agent, agentType),
+      expires_in: auth.tokenService.accessTokenSeconds,
+      token_type: 'Bearer',
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+const authenticateMonitoringAgent = auth.authenticateAgent('monitoring-agent', getAgent);
+const authenticateLogAgent = auth.authenticateAgent('log-agent', getAgent);
+
+async function receiveMonitoringMetrics(req, res, next) {
+  try {
+    const bodyAgentId = req.body?.agentId;
+    if (bodyAgentId !== undefined && bodyAgentId !== req.agent.agentId && bodyAgentId !== req.agent.id) {
+      return res.status(401).json({ error: 'Agent ID không khớp với access token.' });
+    }
+    let metrics;
+    try {
+      metrics = validateAgentMetrics(req.body?.metrics);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+    const receivedAt = new Date();
+    if (Math.abs(receivedAt.getTime() - metrics.sampledAt.getTime()) > 5 * 60 * 1000) {
+      return res.status(400).json({ error: 'Thời điểm metrics lệch quá 5 phút so với máy chủ.' });
+    }
+
+    await saveAgentMetric(req.agent.id, metrics);
+    await updateAgentLastSeen(req.agent.id, receivedAt);
+    res.status(202).json({ receivedAt: receivedAt.toISOString() });
+  } catch (error) {
+    next(error);
+  }
+}
+
+app.post('/api/agent/metrics', authenticateMonitoringAgent, receiveMonitoringMetrics);
+app.post('/api/monitoring/heartbeat', authenticateMonitoringAgent, receiveMonitoringMetrics);
+
+app.post('/api/logs/ingest', authenticateLogAgent, async (req, res, next) => {
+  try {
+    if (req.agent.logMonitoringEnabled !== true) {
+      return res.status(423).json({ error: 'Theo dõi Log đang tắt cho Agent này.' });
+    }
+    const events = Array.isArray(req.body?.events)
+      ? req.body.events
+      : req.body?.event ? [req.body.event] : [];
+    if (!events.length || events.length > 100) {
+      return res.status(400).json({ error: 'Yêu cầu cần có từ 1 đến 100 log events.' });
+    }
+    for (const event of events) {
+      if (event.agent_id !== undefined &&
+        event.agent_id !== req.agent.agentId && event.agent_id !== req.agent.id) {
+        return res.status(400).json({ error: 'Agent ID trong Log không khớp với access token.' });
+      }
+      await saveTcpLog(req.agent, { ...event, agent_id: req.agent.agentId });
+    }
+    res.status(202).json({ accepted: events.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.use('/api', auth.authenticate);
+
+app.get('/api/agents', auth.requireAdmin, async (_req, res, next) => {
+  try {
+    const [agents, monitors] = await Promise.all([listAgents(), listMonitors()]);
+    const monitorById = new Map(monitors.map((monitor) => [monitor.id, monitor]));
+    res.json(agents.map((agent) => ({
+      ...agent,
+      logMonitoringEnabled: agent.logMonitoringEnabled === true,
+      status: getAgentStatus(agent),
+      monitor: agent.monitorId ? monitorById.get(agent.monitorId) ?? null : null,
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch('/api/agents/:id', auth.requireAdmin, async (req, res, next) => {
+  try {
+    let changes;
+    try {
+      changes = validateAgentUpdate(req.body);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+
+    const agent = await getAgent(req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+    if (await agentIdInUse(changes.agentId, agent.id)) {
+      return res.status(409).json({ error: 'Agent ID này đã được sử dụng.' });
+    }
+
+    if (agent.agentId !== changes.agentId) {
+      await migrateAgentIdentityData(agent.agentId, changes.agentId);
+    }
+
+    let updatedAgent;
+    try {
+      updatedAgent = await updateAgent(agent.id, changes);
+    } catch (error) {
+      if (error?.code === 11000) {
+        return res.status(409).json({ error: 'Agent ID này đã được sử dụng.' });
+      }
+      throw error;
+    }
+    if (!updatedAgent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+    res.json({
+      ...updatedAgent,
+      logMonitoringEnabled: updatedAgent.logMonitoringEnabled === true,
+      status: getAgentStatus(updatedAgent),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch('/api/agents/:id/log-monitoring', auth.requireAdmin, async (req, res, next) => {
+  try {
+    if (typeof req.body?.enabled !== 'boolean') {
+      return res.status(400).json({ error: 'Trạng thái theo dõi Log không hợp lệ.' });
+    }
+    const agent = await getAgent(req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+
+    if (storageMode === 'mongodb') {
+      await MonitoringAgent.updateOne(
+        { _id: agent.id },
+        { $set: { logMonitoringEnabled: req.body.enabled } },
+      );
+    } else {
+      const currentAgent = memory.agents.find((item) => item.id === agent.id);
+      if (!currentAgent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+      currentAgent.logMonitoringEnabled = req.body.enabled;
+    }
+    const updatedAgent = await getAgent(agent.id);
+    if (!updatedAgent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+    res.json({
+      ...updatedAgent,
+      logMonitoringEnabled: updatedAgent.logMonitoringEnabled === true,
+      status: getAgentStatus(updatedAgent),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/agents', auth.requireAdmin, async (req, res, next) => {
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const agentId = typeof req.body?.agentId === 'string' ? req.body.agentId.trim() : '';
+    const intervalSeconds = req.body?.intervalSeconds === undefined ? 30 : req.body.intervalSeconds;
+    const monitorId = req.body?.monitorId || '';
+    if (!name || name.length > 80 || !agentId || agentId.length > 128 ||
+      !/^[a-zA-Z0-9._-]+$/.test(agentId) ||
+      !Number.isInteger(intervalSeconds) || intervalSeconds < 15 || intervalSeconds > 300 ||
+      (monitorId && typeof monitorId !== 'string')) {
+      return res.status(400).json({ error: 'Agent ID, tên, chu kỳ hoặc website liên kết không hợp lệ.' });
+    }
+    if (monitorId && !await getMonitor(monitorId)) {
+      return res.status(400).json({ error: 'Không tìm thấy website cần liên kết với Agent.' });
+    }
+
+    const monitoringToken = createAgentToken();
+    const logToken = createAgentToken();
+    const agent = await createAgent({
+      name,
+      agentId,
+      monitorId,
+      intervalSeconds,
+      tokenHash: hashAgentToken(monitoringToken),
+      logTokenHash: hashAgentToken(logToken),
+      logMonitoringEnabled: false,
+    });
+    res.status(201).json({
+      ...agent,
+      status: 'OFFLINE',
+      credentials: {
+        monitoring_token: monitoringToken,
+        log_token: logToken,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/agents/:id/credentials/rotate', auth.requireAdmin, async (req, res, next) => {
+  try {
+    const agent = await getAgent(req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+
+    const monitoringToken = createAgentToken();
+    const logToken = createAgentToken();
+    const credentialUpdate = {
+      tokenHash: hashAgentToken(monitoringToken),
+      logTokenHash: hashAgentToken(logToken),
+    };
+    if (storageMode === 'mongodb') {
+      await MonitoringAgent.updateOne(
+        { _id: agent.id },
+        { $set: credentialUpdate, $inc: { authVersion: 1 } },
+      );
+    } else {
+      Object.assign(memory.agents.find((item) => item.id === agent.id), credentialUpdate);
+      const currentAgent = memory.agents.find((item) => item.id === agent.id);
+      currentAgent.authVersion = (currentAgent.authVersion ?? 0) + 1;
+    }
+    res.json({
+      agentId: agent.agentId,
+      credentials: { monitoring_token: monitoringToken, log_token: logToken },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete('/api/agents/:id', auth.requireAdmin, async (req, res, next) => {
+  try {
+    if (!await removeAgent(req.params.id)) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+    res.status(204).end();
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/agents/:id/metrics', auth.requireAdmin, async (req, res, next) => {
+  try {
+    const agent = await getAgent(req.params.id);
+    if (!agent) return res.status(404).json({ error: 'Không tìm thấy Agent.' });
+    res.json({
+      agent: {
+        ...agent,
+        logMonitoringEnabled: agent.logMonitoringEnabled === true,
+        status: getAgentStatus(agent),
+      },
+      samples: await agentMetricsFor(agent.id, rangeStart(req.query.range)),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/logs', auth.requireAdmin, async (req, res, next) => {
+  try {
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(500, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+    const filter = {};
+    if (req.query.agentId) filter.agentId = String(req.query.agentId);
+    else if (Object.prototype.hasOwnProperty.call(req.query, 'agentIds')) {
+      const agentIds = String(req.query.agentIds || '').split(',').filter(Boolean);
+      if (agentIds.length > 500) return res.status(400).json({ error: 'Chỉ được lọc tối đa 500 Agent.' });
+      filter.agentId = { $in: agentIds };
+    }
+    if (req.query.level && ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].includes(String(req.query.level).toUpperCase())) {
+      filter.level = String(req.query.level).toUpperCase();
+    }
+    if (req.query.source && ['system', 'application'].includes(String(req.query.source).toLowerCase())) {
+      filter.source = String(req.query.source).toLowerCase();
+    }
+    if (req.query.search) filter.message = { $regex: String(req.query.search).slice(0, 256), $options: 'i' };
+    if (req.query.from || req.query.to) {
+      filter.timestamp = {};
+      if (req.query.from && Number.isFinite(new Date(req.query.from).getTime())) {
+        filter.timestamp.$gte = new Date(req.query.from);
+      }
+      if (req.query.to && Number.isFinite(new Date(req.query.to).getTime())) {
+        filter.timestamp.$lte = new Date(req.query.to);
+      }
+    }
+
+    let records;
+    let total;
+    if (storageMode === 'mongodb') {
+      total = await LogEvent.countDocuments(filter);
+      records = await LogEvent.find(filter).sort(logReceivedAtSort).skip((page - 1) * limit).limit(limit).lean();
+      records = records.map((record) => ({
+        ...serialize(record),
+        id: String(record._id),
+        eventId: record.eventId,
+      }));
+    } else {
+      const levels = filter.level ? [filter.level] : null;
+      const agentId = typeof filter.agentId === 'string' ? filter.agentId : null;
+      const agentIds = Array.isArray(filter.agentId?.$in) ? filter.agentId.$in : null;
+      const from = filter.timestamp?.$gte?.getTime();
+      const to = filter.timestamp?.$lte?.getTime();
+      records = memory.logs.filter((record) =>
+        (!agentId || record.agentId === agentId) &&
+        (!agentIds || agentIds.includes(record.agentId)) &&
+        (!levels || levels.includes(record.level)) &&
+        (!filter.source || record.source === filter.source) &&
+        (!Number.isFinite(from) || new Date(record.timestamp).getTime() >= from) &&
+        (!Number.isFinite(to) || new Date(record.timestamp).getTime() <= to) &&
+        (!filter.message || record.message.toLowerCase().includes(String(req.query.search).toLowerCase())))
+        .sort(compareLogsByReceivedAtDescending);
+      total = records.length;
+      records = records.slice((page - 1) * limit, page * limit);
+    }
+    res.json({ page, limit, total, items: records });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/logs/:id', auth.requireAdmin, async (req, res, next) => {
+  try {
+    let record;
+    if (storageMode === 'mongodb') {
+      record = await LogEvent.findOne({
+        $or: [{ eventId: req.params.id }, ...(mongoose.isValidObjectId(req.params.id) ? [{ _id: req.params.id }] : [])],
+      }).lean();
+      if (record) record = { ...serialize(record), id: String(record._id), eventId: record.eventId };
+    } else {
+      record = memory.logs.find((item) => item.id === req.params.id || item.eventId === req.params.id) ?? null;
+    }
+    if (!record) return res.status(404).json({ error: 'Không tìm thấy log.' });
+    res.json(record);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/dashboard/summary', auth.requireAdmin, async (_req, res, next) => {
+  try {
+    const [agents, monitors, logs, incidents] = await Promise.all([
+      listAgents(),
+      listMonitors(),
+      storageMode === 'mongodb'
+        ? LogEvent.find().sort({ timestamp: -1 }).limit(10000).lean()
+        : memory.logs.slice(-10000),
+      storageMode === 'mongodb'
+        ? Incident.find().lean()
+        : memory.incidents,
+    ]);
+    const counts = { INFO: 0, WARNING: 0, ERROR: 0, CRITICAL: 0 };
+    for (const log of logs) if (counts[log.level] !== undefined) counts[log.level]++;
+    res.json({
+      totalAgents: agents.length,
+      onlineAgents: agents.filter((agent) => getAgentStatus(agent) === 'ONLINE').length,
+      offlineAgents: agents.filter((agent) => getAgentStatus(agent) === 'OFFLINE').length,
+      totalLogs: storageMode === 'mongodb' ? await LogEvent.countDocuments() : memory.logs.length,
+      ...counts,
+      activeIncidents: incidents.filter((incident) => incident.status === 'OPEN').length,
+      totalMonitors: monitors.length,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 
 app.post('/api/diagnosis/translate', async (req, res, next) => {
   try {
@@ -887,6 +1556,21 @@ async function start() {
   }
 
   app.listen(port, '0.0.0.0', () => console.info(`[server] API sẵn sàng tại http://localhost:${port}`));
+  startLogReceiver({
+    port: Number(process.env.TCP_LOG_PORT || 5001),
+    host: process.env.TCP_LOG_HOST || '0.0.0.0',
+    authenticateAgent: findTcpAgent,
+    saveLog: saveTcpLog,
+    heartbeat: async (agentId) => {
+      const agent = storageMode === 'mongodb'
+        ? await MonitoringAgent.findById(agentId)
+        : memory.agents.find((item) => item.id === agentId);
+      if (!agent) return false;
+      const heartbeatAt = new Date();
+      await updateAgentLastSeen(agentId, heartbeatAt);
+      return agent.logMonitoringEnabled === true;
+    },
+  });
   void retryOpenIncidentAlerts().catch((error) => console.error('[alert] Không thể thử lại các cảnh báo đang mở:', error));
   cron.schedule('* * * * *', () => {
     void runScheduledChecks().catch((error) => console.error('[monitor] Lịch kiểm tra thất bại:', error));

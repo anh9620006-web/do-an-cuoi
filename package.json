@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node server/index.js",
+    "agent": "node agent/monitoring-agent.js",
     "dev": "concurrently -k -n client,server -c cyan,green \"vite --port=3000 --strictPort\" \"node --watch server/index.js\"",
     "build": "vite build",
     "preview": "vite preview",
@@ -15,14 +16,17 @@
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "bcryptjs": "^3.0.3",
     "dotenv": "^17.4.2",
     "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.3",
     "lucide-react": "^0.546.0",
     "mongoose": "^8.24.7",
     "node-cron": "^4.2.1",
     "nodemailer": "^10.2.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "systeminformation": "^5.33.23",
     "vite": "^8.3.0"
   },
   "devDependencies": {

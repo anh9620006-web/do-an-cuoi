@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { AlertTriangle, Check, ExternalLink, Globe2, History, LoaderCircle, Pause, Pencil, Play, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, ExternalLink, Globe2, History, LoaderCircle, Pause, Pencil, Play, RefreshCw, Search, Server, Trash2, X } from 'lucide-react';
 import { api } from '../api';
-import type { Account, HealthCheck, Monitor, MonitorInput, MonitorStatus, Report } from '../types/monitor';
+import type { Account, CreateAgentInput, CreatedMonitoringAgent, HealthCheck, Monitor, MonitorInput, MonitorStatus, Report } from '../types/monitor';
 import type { TimeRange } from '../types/app';
 import { formatDate, formatMs, formatPercent, statusLabel } from '../utils/format';
 import { rangeLabels } from '../utils/report';
@@ -9,7 +9,7 @@ import { StatusBadge } from './charts';
 import { DiagnosisPanel } from './dashboard-widgets';
 import { useLanguage } from '../i18n';
 
-// Tạo mới hoặc chỉnh sửa cấu hình giám sát website.
+// Tạo website, đăng ký máy Agent mới hoặc chỉnh sửa cấu hình website.
 export function MonitorDialog({
   monitor,
   users,
@@ -17,6 +17,7 @@ export function MonitorDialog({
   error,
   onClose,
   onSave,
+  onCreateAgent,
 }: {
   monitor: Monitor | null;
   users: Account[];
@@ -24,16 +25,42 @@ export function MonitorDialog({
   error: string;
   onClose: () => void;
   onSave: (input: MonitorInput) => void;
+  onCreateAgent: (input: CreateAgentInput) => Promise<CreatedMonitoringAgent>;
 }) {
   const { t } = useLanguage();
+  const [entryType, setEntryType] = useState<'website' | 'machine'>('website');
   const [name, setName] = useState(monitor?.name ?? '');
   const [url, setUrl] = useState(monitor?.url ?? '');
   const [intervalSeconds, setIntervalSeconds] = useState(monitor?.intervalSeconds ?? 60);
   const [slowThresholdMs, setSlowThresholdMs] = useState(monitor?.slowThresholdMs ?? 1000);
   const [ownerId, setOwnerId] = useState(monitor?.ownerId ?? '');
+  const [agentId, setAgentId] = useState('');
+  const [agentIntervalSeconds, setAgentIntervalSeconds] = useState(30);
+  const [createdAgent, setCreatedAgent] = useState<CreatedMonitoringAgent | null>(null);
+  const [agentApiUrl, setAgentApiUrl] = useState(window.location.origin);
+  const agentApiUrlIsHttps = (() => {
+    try {
+      return new URL(agentApiUrl).protocol === 'https:';
+    } catch {
+      return false;
+    }
+  })();
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!monitor && entryType === 'machine') {
+      try {
+        const created = await onCreateAgent({
+          name: name.trim(),
+          agentId: agentId.trim(),
+          intervalSeconds: agentIntervalSeconds,
+        });
+        setCreatedAgent(created);
+      } catch {
+        // The parent surfaces API errors through the dialog error prop.
+      }
+      return;
+    }
     onSave({ name: name.trim(), url: url.trim(), enabled: monitor?.enabled ?? true, intervalSeconds, slowThresholdMs, ownerId });
   }
 
@@ -43,56 +70,114 @@ export function MonitorDialog({
         <div className={tw("dialog-heading")}>
           <div>
             <p className={tw("eyebrow")}>{t('CẤU HÌNH GIÁM SÁT')}</p>
-            <h2 id="monitor-dialog-title">{t(monitor ? 'Chỉnh sửa website' : 'Thêm website mới')}</h2>
+            <h2 id="monitor-dialog-title">{t(monitor ? 'Chỉnh sửa website' : entryType === 'machine' ? 'Thêm máy LAN' : 'Thêm website mới')}</h2>
           </div>
           <button className={tw("icon-button")} type="button" aria-label={t('Đóng')} onClick={onClose}><X size={18} /></button>
         </div>
         {error && <div className={tw("inline-error dialog-error")}><AlertTriangle size={15} />{t(error)}</div>}
-        <form onSubmit={submit} className={tw("monitor-form")}>
-          <label>
-            {t('Tên website')}
-            <input autoFocus required maxLength={80} placeholder={t('Ví dụ: Trang chủ công ty')} value={name} onChange={(event) => setName(event.target.value)} />
-          </label>
-          <label>
-            {t('URL cần theo dõi')}
-            <input required type="url" placeholder="https://example.com" value={url} onChange={(event) => setUrl(event.target.value)} />
-            <small>{t('Hỗ trợ HTTP/HTTPS công khai, localhost hoặc IP IPv4 riêng (mạng LAN). Địa chỉ local được truy cập từ máy chạy backend.')}</small>
-          </label>
-          <div className={tw("form-grid")}>
-            <label>
-              {t('Tần suất kiểm tra')}
-              <select value={intervalSeconds} onChange={(event) => setIntervalSeconds(Number(event.target.value))}>
-                <option value={60}>{t('Mỗi 1 phút')}</option>
-                <option value={300}>{t('Mỗi 5 phút')}</option>
-                <option value={900}>{t('Mỗi 15 phút')}</option>
-              </select>
-            </label>
-            <label>
-              {t('Ngưỡng phản hồi chậm')}
-              <span className={tw("input-with-unit")}>
-                <input type="number" min={100} max={30000} step={100} value={slowThresholdMs} onChange={(event) => setSlowThresholdMs(Number(event.target.value))} required />
-                <span>ms</span>
-              </span>
-            </label>
+        {!monitor && !createdAgent && (
+          <div className={tw("entry-type-switch")} role="group" aria-label={t('Loại cần thêm')}>
+            <button type="button" className={tw(entryType === 'website' ? 'entry-type-active' : '')} aria-pressed={entryType === 'website'} onClick={() => setEntryType('website')}>
+              <Globe2 size={15} /> {t('Website')}
+            </button>
+            <button type="button" className={tw(entryType === 'machine' ? 'entry-type-active' : '')} aria-pressed={entryType === 'machine'} onClick={() => setEntryType('machine')}>
+              <Server size={15} /> {t('Máy LAN')}
+            </button>
           </div>
-          <label>
-            {t('Cho phép User theo dõi')}
-            <select value={ownerId} onChange={(event) => setOwnerId(event.target.value)}>
-              <option value="">{t('Chỉ Admin xem được')}</option>
-              {users.filter((user) => user.role === 'user' && user.isActive).map((user) => (
-                <option key={user.id} value={user.id}>{user.username}</option>
-              ))}
-            </select>
-            <small>{t('User được gán mới xem được website, lịch sử và báo cáo liên quan.')}</small>
-          </label>
+        )}
+        {createdAgent ? (
+          <div className={tw("agent-setup")}>
+            <div className={tw("agent-setup-success")}><Check size={16} /> {t('Đã đăng ký máy. Hãy cài Agent để bắt đầu gửi chỉ số.')}</div>
+            <p><strong>{createdAgent.name}</strong> ({createdAgent.agentId}) · {t('Máy sẽ hiện OFFLINE đến khi Agent được cài và chạy.')}</p>
+            <p>{t('Sao chép thư mục agent/ của dự án sang máy cần theo dõi, cài Node.js 20.19+ hoặc 22.12+, rồi chạy npm install trong thư mục đó.')}</p>
+            <label>
+              {t('Địa chỉ HTTPS của backend có thể truy cập từ máy LAN')}
+              <input required type="url" value={agentApiUrl} onChange={(event) => setAgentApiUrl(event.target.value)} />
+            </label>
+            <small>{t('Agent chỉ gửi dữ liệu tới backend HTTPS có chứng chỉ hợp lệ. Nếu dashboard không dùng địa chỉ backend này, hãy thay bằng URL HTTPS mà máy LAN truy cập được.')}</small>
+            {!agentApiUrlIsHttps && <small role="alert">{t('URL backend phải bắt đầu bằng HTTPS để Agent chấp nhận kết nối.')}</small>}
+            <pre className={tw("agent-config")}><code>{`MONITORING_API_URL=${agentApiUrl.trim()}
+MONITORING_AGENT_ID=${createdAgent.id}
+MONITORING_AGENT_TOKEN=${createdAgent.credentials.monitoring_token}
+MONITORING_INTERVAL_SECONDS=${agentIntervalSeconds}`}</code></pre>
+            <p>{t('Lưu các dòng trên thành biến môi trường cho Agent, sau đó chạy npm start. Token chỉ hiển thị lần này; hãy giữ bí mật.')}</p>
+            <div className={tw("dialog-actions")}>
+              <button type="button" className={tw("button button-primary")} onClick={onClose}>{t('Đóng hướng dẫn')}</button>
+            </div>
+          </div>
+        ) : (
+        <form onSubmit={submit} className={tw("monitor-form")}>
+          {entryType === 'website' || monitor ? (
+            <>
+              <label>
+                {t('Tên website')}
+                <input autoFocus required maxLength={80} placeholder={t('Ví dụ: Trang chủ công ty')} value={name} onChange={(event) => setName(event.target.value)} />
+              </label>
+              <label>
+                {t('URL cần theo dõi')}
+                <input required type="url" placeholder="https://example.com" value={url} onChange={(event) => setUrl(event.target.value)} />
+                <small>{t('Hỗ trợ HTTP/HTTPS công khai, localhost hoặc IP IPv4 riêng (mạng LAN). Địa chỉ local được truy cập từ máy chạy backend.')}</small>
+              </label>
+              <div className={tw("form-grid")}>
+                <label>
+                  {t('Tần suất kiểm tra')}
+                  <select value={intervalSeconds} onChange={(event) => setIntervalSeconds(Number(event.target.value))}>
+                    <option value={60}>{t('Mỗi 1 phút')}</option>
+                    <option value={300}>{t('Mỗi 5 phút')}</option>
+                    <option value={900}>{t('Mỗi 15 phút')}</option>
+                  </select>
+                </label>
+                <label>
+                  {t('Ngưỡng phản hồi chậm')}
+                  <span className={tw("input-with-unit")}>
+                    <input type="number" min={100} max={30000} step={100} value={slowThresholdMs} onChange={(event) => setSlowThresholdMs(Number(event.target.value))} required />
+                    <span>ms</span>
+                  </span>
+                </label>
+              </div>
+              <label>
+                {t('Cho phép User theo dõi')}
+                <select value={ownerId} onChange={(event) => setOwnerId(event.target.value)}>
+                  <option value="">{t('Chỉ Admin xem được')}</option>
+                  {users.filter((user) => user.role === 'user' && user.isActive).map((user) => (
+                    <option key={user.id} value={user.id}>{user.username}</option>
+                  ))}
+                </select>
+                <small>{t('User được gán mới xem được website, lịch sử và báo cáo liên quan.')}</small>
+              </label>
+            </>
+          ) : (
+            <>
+              <label>
+                {t('Tên máy')}
+                <input autoFocus required maxLength={80} placeholder={t('Ví dụ: Máy chủ phòng kế toán')} value={name} onChange={(event) => setName(event.target.value)} />
+              </label>
+              <label>
+                {t('IPv4 hoặc mã Agent')}
+                <input required maxLength={128} pattern="[a-zA-Z0-9._-]+" placeholder="192.168.1.25" value={agentId} onChange={(event) => setAgentId(event.target.value)} />
+                <small>{t('Có thể nhập IPv4 LAN, ví dụ 192.168.1.25, làm mã Agent duy nhất. Đây chỉ là mã nhận diện; Agent trên máy sẽ chủ động gửi dữ liệu tới backend HTTPS.')}</small>
+              </label>
+              <label>
+                {t('Tần suất gửi chỉ số')}
+                <select value={agentIntervalSeconds} onChange={(event) => setAgentIntervalSeconds(Number(event.target.value))}>
+                  <option value={15}>{t('Mỗi 15 giây')}</option>
+                  <option value={30}>{t('Mỗi 30 giây')}</option>
+                  <option value={60}>{t('Mỗi 1 phút')}</option>
+                  <option value={300}>{t('Mỗi 5 phút')}</option>
+                </select>
+              </label>
+              <small>{t('Máy LAN cần chạy Agent và kết nối được tới backend HTTPS. Chỉ số gồm trạng thái Agent, CPU, RAM và Disk.')}</small>
+            </>
+          )}
           <div className={tw("dialog-actions")}>
             <button type="button" className={tw("button button-quiet")} onClick={onClose}>{t('Hủy')}</button>
             <button type="submit" className={tw("button button-primary px-3 py-1 text-[10px] whitespace-nowrap")} disabled={saving}>
               {saving ? <LoaderCircle size={14} className={tw("spin")} /> : <Check size={14} />}
-              {t(monitor ? 'Lưu thay đổi' : 'Thêm website')}
+              {t(monitor ? 'Lưu thay đổi' : entryType === 'machine' ? 'Thêm máy LAN' : 'Thêm website')}
             </button>
           </div>
         </form>
+        )}
       </section>
     </div>
   );
@@ -332,11 +417,16 @@ const tailwindClasses: Record<string, string> = {
   'loading-row': 'flex min-h-[150px] items-center justify-center gap-[10px] text-[12px] text-[#a0b0c3]',
   'modal-backdrop': 'fixed inset-0 z-50 grid place-items-center bg-[#080d16b8] p-5 backdrop-blur-[4px]',
   dialog: 'w-full max-w-[650px] max-h-[90vh] overflow-y-auto rounded-xl border border-[#344257] bg-[#1c293a] p-6 text-[#e6edf8] shadow-[0_24px_80px_#060b1480] max-[640px]:p-4',
+  'entry-type-switch': 'mb-4 grid grid-cols-2 gap-2 [&_button]:flex [&_button]:items-center [&_button]:justify-center [&_button]:gap-2 [&_button]:rounded-md [&_button]:border [&_button]:border-[#3a4b60] [&_button]:bg-[#121e2e] [&_button]:px-3 [&_button]:py-2.5 [&_button]:text-[11px] [&_button]:text-[#aab8ca]',
+  'entry-type-active': '!border-[#46a9df] !bg-[#1b3448] !text-[#d8f1ff]',
+  'agent-setup-success': 'flex items-center gap-2 rounded-md border border-[#33745b] bg-[#203c35] p-3 text-[#7de0ae]',
+  'agent-config': 'overflow-x-auto rounded-md border border-[#34445a] bg-[#121e2e] p-3 text-[10px] leading-[1.7] text-[#cde4f5]',
   'history-dialog': 'max-w-[890px]',
   'delete-dialog': 'w-full max-w-[450px] rounded-xl border border-[#74424a] bg-[#1c293a] p-6 text-center text-[#e6edf8] shadow-[0_24px_80px_#060b1480] [&_h2]:mb-2 [&_h2]:text-[18px] [&_h2]:text-[#f0f4fa] [&_p]:mb-5 [&_p]:text-[12px] [&_p]:leading-[1.7] [&_p]:text-[#c2ccda] [&_p_strong]:text-white]',
   'delete-warning-icon': 'mx-auto mb-4 grid size-11 place-items-center rounded-full border border-[#74424a] bg-[#412a33] text-[#ff9299]',
   'dialog-heading': 'mb-5 flex items-start justify-between gap-[15px] [&_h2]:mb-0 [&_h2]:text-[18px] [&_h2]:text-[#f0f4fa] [&_.eyebrow]:mb-[7px]',
   'monitor-form': 'grid gap-[15px] [&_label]:grid [&_label]:gap-[7px] [&_label]:text-[11px] [&_label]:font-semibold [&_label]:text-[#c9d3e0] [&_input]:min-h-[39px] [&_input]:w-full [&_input]:rounded-md [&_input]:border [&_input]:border-[#3a4b60] [&_input]:bg-[#121e2e] [&_input]:px-[11px] [&_input]:text-[12px] [&_input]:text-[#e7edf6] [&_input]:outline-none [&_input]:placeholder:text-[#78899e] [&_input:focus]:border-[#46a9df] [&_select]:min-h-[39px] [&_select]:w-full [&_select]:rounded-md [&_select]:border [&_select]:border-[#3a4b60] [&_select]:bg-[#121e2e] [&_select]:px-[11px] [&_select]:text-[12px] [&_select]:text-[#e7edf6] [&_select]:outline-none [&_select:focus]:border-[#46a9df] [&_small]:text-[10px] [&_small]:font-normal [&_small]:text-[#93a3b7]',
+  'agent-setup': 'grid gap-3 text-[11px] leading-[1.6] text-[#c2ccda] [&_p]:m-0 [&_label]:grid [&_label]:gap-[7px] [&_label]:text-[11px] [&_label]:font-semibold [&_label]:text-[#c9d3e0] [&_input]:min-h-[39px] [&_input]:w-full [&_input]:rounded-md [&_input]:border [&_input]:border-[#3a4b60] [&_input]:bg-[#121e2e] [&_input]:px-[11px] [&_input]:text-[12px] [&_input]:text-[#e7edf6] [&_input]:outline-none [&_input:focus]:border-[#46a9df] [&_small]:text-[10px] [&_small]:font-normal [&_small]:text-[#93a3b7]',
   'form-grid': 'grid grid-cols-2 gap-3 max-[640px]:grid-cols-1',
   'input-with-unit': 'relative [&_input]:pr-[38px] [&>span]:absolute [&>span]:right-[11px] [&>span]:top-1/2 [&>span]:-translate-y-1/2 [&>span]:text-[10px] [&>span]:font-normal [&>span]:text-[#93a3b7]',
   'dialog-actions': 'mt-1 flex justify-end gap-2',

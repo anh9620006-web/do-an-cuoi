@@ -1,0 +1,11 @@
+{
+  "name": "website-monitoring-agent",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node monitoring-agent.js"
+  },
+  "dependencies": {
+    "systeminformation": "^5.30.7"
+  }
+}

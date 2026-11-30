@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import DashboardPage from './DashboardPage';
 import IncidentsPage from './IncidentsPage';
+import LogsPage from './LogsPage';
 import MonitorsPage from './MonitorsPage';
 import ReportsPage from './ReportsPage';
 import UsersPage from './UsersPage';
@@ -23,6 +24,8 @@ export default function PageContent(props: PageContentProps) {
       return <IncidentsPage {...props} statusFilter={statusFilter} setStatusFilter={setStatusFilter} />;
     case 'reports':
       return <ReportsPage {...props} />;
+    case 'logs':
+      return props.isAdmin ? <LogsPage /> : null;
     case 'users':
       return <UsersPage {...props} />;
   }

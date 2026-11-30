@@ -5,6 +5,7 @@ export function isAllowedLocalIPv4(address) {
   const [first, second] = address.split('.').map(Number);
   return first === 10 ||
     first === 127 ||
+    (first === 100 && second >= 64 && second <= 127) ||
     (first === 172 && second >= 16 && second <= 31) ||
     (first === 192 && second === 168);
 }

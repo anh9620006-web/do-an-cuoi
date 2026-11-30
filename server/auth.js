@@ -1,5 +1,6 @@
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import bcrypt from 'bcryptjs';
 import express from 'express';
 import mongoose from 'mongoose';
 import { isAdmin } from './authorization.js';
@@ -11,20 +12,21 @@ import {
   hashPasswordResetCode,
   passwordResetCodeMatches,
 } from './password-reset.js';
+import { parseTokenLifetime } from './token-service.js';
 
 const scrypt = promisify(scryptCallback);
-const sessionCookie = 'uptime_session';
-const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
+const refreshCookie = 'uptime_refresh';
 const passwordResetLifetimeMs = 10 * 60 * 1000;
 const passwordResetCooldownMs = 60 * 1000;
 const passwordResetMaxAttempts = 5;
-const sessions = new Map();
+const bcryptSha256Prefix = '$bcrypt-sha256$';
 
 const userSchema = new mongoose.Schema({
   username: { type: String, required: true, trim: true, minlength: 3, maxlength: 32 },
   usernameLower: { type: String, required: true, unique: true, index: true },
-  passwordSalt: { type: String, required: true, select: false },
+  passwordSalt: { type: String, default: '', select: false },
   passwordHash: { type: String, required: true, select: false },
+  tokenVersion: { type: Number, default: 0 },
   email: { type: String, default: '' },
   passwordResetCodeHash: { type: String, default: '', select: false },
   passwordResetExpiresAt: { type: Date, default: null, select: false },
@@ -36,13 +38,38 @@ const userSchema = new mongoose.Schema({
 
 const User = mongoose.models.User || mongoose.model('User', userSchema);
 
-async function hashPassword(password, salt = randomBytes(16).toString('hex')) {
-  const hash = await scrypt(password, salt, 64);
-  return { salt, hash: hash.toString('hex') };
+const refreshTokenSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
+  familyId: { type: String, required: true, index: true },
+  tokenHash: { type: String, required: true, unique: true, select: false },
+  expiresAt: { type: Date, required: true },
+  revokedAt: { type: Date, default: null },
+  replacedBy: { type: String, default: '' },
+}, { timestamps: true });
+refreshTokenSchema.index({ expiresAt:  1 }, { expireAfterSeconds: 0 });
+const RefreshToken = mongoose.models.RefreshToken || mongoose.model('RefreshToken', refreshTokenSchema);
+
+const revokedAccessTokenSchema = new mongoose.Schema({
+  jti: { type: String, required: true, unique: true },
+  userId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
+  expiresAt: { type: Date, required: true },
+}, { timestamps: true });
+revokedAccessTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+const RevokedAccessToken = mongoose.models.RevokedAccessToken ||
+  mongoose.model('RevokedAccessToken', revokedAccessTokenSchema);
+
+export async function hashPassword(password) {
+  const prehash = createHash('sha256').update(password).digest('hex');
+  return { salt: '', hash: `${bcryptSha256Prefix}${await bcrypt.hash(prehash, 12)}` };
 }
 
-async function passwordMatches(password, salt, expectedHash) {
-  const { hash } = await hashPassword(password, salt);
+export async function passwordMatches(password, salt, expectedHash) {
+  if (expectedHash.startsWith(bcryptSha256Prefix)) {
+    const prehash = createHash('sha256').update(password).digest('hex');
+    return bcrypt.compare(prehash, expectedHash.slice(bcryptSha256Prefix.length));
+  }
+  if (/^\$2[aby]\$/.test(expectedHash)) return bcrypt.compare(password, expectedHash);
+  const hash = (await scrypt(password, salt, 64)).toString('hex');
   const expected = Buffer.from(expectedHash, 'hex');
   const actual = Buffer.from(hash, 'hex');
   return expected.length === actual.length && timingSafeEqual(expected, actual);
@@ -65,16 +92,37 @@ function publicUser(user) {
   };
 }
 
-function readSessionToken(req) {
+function readCookie(req, name) {
   const cookie = req.headers.cookie?.split(';').map((part) => part.trim())
-    .find((part) => part.startsWith(`${sessionCookie}=`));
-  return cookie ? cookie.slice(sessionCookie.length + 1) : '';
+    .find((part) => part.startsWith(`${name}=`));
+  if (!cookie) return '';
+  try {
+    return decodeURIComponent(cookie.slice(name.length + 1));
+  } catch {
+    return '';
+  }
 }
 
-function setSessionCookie(res, token, maxAge) {
+function readBearerToken(req) {
+  const match = /^Bearer ([^\s]+)$/i.exec(req.get('authorization') || '');
+  return match?.[1] || '';
+}
+
+function getDeviceName(req) {
+  const userAgent = req.get('user-agent');
+  return typeof userAgent === 'string'
+    ? userAgent.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 128) || 'web'
+    : 'web';
+}
+
+function hashOpaqueToken(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function setRefreshCookie(res, token, maxAge) {
   const attributes = [
-    `${sessionCookie}=${encodeURIComponent(token)}`,
-    'Path=/',
+    `${refreshCookie}=${encodeURIComponent(token)}`,
+    'Path=/api/auth',
     'HttpOnly',
     'SameSite=Lax',
     `Max-Age=${maxAge}`,
@@ -83,30 +131,110 @@ function setSessionCookie(res, token, maxAge) {
   res.setHeader('Set-Cookie', attributes.join('; '));
 }
 
-export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer }) {
+export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer, tokenService }) {
+  if (!tokenService) throw new Error('JWT token service is required.');
+  const refreshLifetimeMs = parseTokenLifetime(
+    process.env.JWT_REFRESH_EXPIRES_IN || '30d',
+    30 * 24 * 60 * 60,
+  ) * 1000;
   const router = express.Router();
 
   async function authenticate(req, res, next) {
-    const token = readSessionToken(req);
-    const session = sessions.get(token);
-    if (!session || session.expiresAt <= Date.now()) {
-      if (token) sessions.delete(token);
-      setSessionCookie(res, '', 0);
-      return res.status(401).json({ error: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.' });
-    }
-
     try {
-      const user = await User.findById(session.userId);
-      if (!user || !user.isActive) {
-        sessions.delete(token);
-        setSessionCookie(res, '', 0);
-        return res.status(401).json({ error: 'Tài khoản không còn hoạt động. Vui lòng đăng nhập lại.' });
+      const token = readBearerToken(req);
+      if (!token) return res.status(401).json({ error: 'Access token bắt buộc.' });
+      const claims = tokenService.verifyAccessToken(token);
+      if (claims.agent_type !== 'web-user' || !claims.sub || !claims.jti || !claims.sid) {
+        return res.status(401).json({ error: 'Access token không hợp lệ.' });
       }
-      req.user = { id: String(user._id), username: user.username, role: user.role };
+      if (await RevokedAccessToken.exists({ jti: claims.jti, expiresAt: { $gt: new Date() } })) {
+        return res.status(401).json({ error: 'Access token đã bị thu hồi.' });
+      }
+      if (!await RefreshToken.exists({
+        familyId: claims.sid,
+        userId: claims.sub,
+        revokedAt: null,
+        expiresAt: { $gt: new Date() },
+      })) {
+        return res.status(401).json({ error: 'Phiên đăng nhập đã bị thu hồi.' });
+      }
+      const user = await User.findById(claims.sub);
+      if (!user || !user.isActive) {
+        return res.status(401).json({ error: 'Tài khoản không còn hoạt động.' });
+      }
+      if ((user.tokenVersion ?? 0) !== (claims.token_version ?? 0)) {
+        return res.status(401).json({ error: 'Access token đã hết hiệu lực.' });
+      }
+      req.authClaims = claims;
+      req.user = {
+        id: String(user._id),
+        username: user.username,
+        email: user.email ?? '',
+        role: user.role,
+      };
       next();
     } catch (error) {
+      if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError' ||
+        error.name === 'NotBeforeError') {
+        return res.status(401).json({ error: 'Access token không hợp lệ hoặc đã hết hạn.' });
+      }
       next(error);
     }
+  }
+
+  async function createRefreshToken(userId, familyId) {
+    const token = randomBytes(48).toString('base64url');
+    const expiresAt = new Date(Date.now() + refreshLifetimeMs);
+    await RefreshToken.create({
+      userId,
+      familyId,
+      tokenHash: hashOpaqueToken(token),
+      expiresAt,
+    });
+    return { token, expiresAt };
+  }
+
+  function createAccessToken(user, familyId, deviceName) {
+    return tokenService.issueAccessToken({
+      sub: String(user._id),
+      claims: {
+        email: user.email ?? '',
+        name: user.username,
+        role: user.role,
+        agent_type: 'web-user',
+        device_name: deviceName,
+        token_version: user.tokenVersion ?? 0,
+        sid: familyId,
+      },
+    });
+  }
+
+  async function createLoginResponse(res, user, deviceName) {
+    const familyId = randomUUID();
+    const refresh = await createRefreshToken(user._id, familyId);
+    return tokenResponse(res, user, createAccessToken(user, familyId, deviceName), refresh.token);
+  }
+
+  async function revokeUserRefreshTokens(userId) {
+    await RefreshToken.updateMany(
+      { userId, revokedAt: null },
+      { $set: { revokedAt: new Date() } },
+    );
+  }
+
+  function tokenResponse(res, user, accessToken, refreshToken) {
+    setRefreshCookie(res, refreshToken, Math.floor(refreshLifetimeMs / 1000));
+    return {
+      ...publicUser(user),
+      tokens: {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        algorithm: 'RS256',
+        expires_in: tokenService.accessTokenSeconds,
+        refresh_expires_in: Math.floor(refreshLifetimeMs / 1000),
+        token_type: 'Bearer',
+      },
+    };
   }
 
   function requireAdmin(req, res, next) {
@@ -115,6 +243,49 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
     }
     next();
   }
+
+  function authenticateAgent(agentType, findAgentById) {
+    return async (req, res, next) => {
+      try {
+        const token = readBearerToken(req);
+        if (!token) return res.status(401).json({ error: 'Agent access token bắt buộc.' });
+        const claims = tokenService.verifyAccessToken(token, { tokenAudience: agentType });
+        if (claims.agent_type !== agentType || claims.role !== 'agent' || !claims.sub ||
+          !claims.agent_id || !claims.jti) {
+          return res.status(401).json({ error: 'Agent access token không hợp lệ.' });
+        }
+        const agent = await findAgentById(claims.sub);
+        if (!agent?.isActive || agent.agentId !== claims.agent_id ||
+          (agent.authVersion ?? 0) !== (claims.token_version ?? 0)) {
+          return res.status(401).json({ error: 'Agent không còn được xác thực.' });
+        }
+        req.agent = agent;
+        req.agentClaims = claims;
+        next();
+      } catch (error) {
+        if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError' ||
+          error.name === 'NotBeforeError') {
+          return res.status(401).json({ error: 'Agent access token không hợp lệ hoặc đã hết hạn.' });
+        }
+        next(error);
+      }
+    };
+  }
+
+  function issueAgentAccessToken(agent, agentType) {
+    return tokenService.issueAccessToken({
+      sub: agent.id,
+      tokenAudience: agentType,
+      claims: {
+        agent_id: agent.agentId,
+        agent_type: agentType,
+        device_name: agent.name,
+        role: 'agent',
+        token_version: agent.authVersion ?? 0,
+      },
+    });
+  }
+
 
   router.post('/register', async (req, res, next) => {
     try {
@@ -163,13 +334,88 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
         return res.status(401).json({ error: 'Tên tài khoản hoặc mật khẩu không chính xác.' });
       }
 
-      const token = randomBytes(32).toString('hex');
-      for (const [activeToken, session] of sessions) {
-        if (session.expiresAt <= Date.now()) sessions.delete(activeToken);
+      if (!user.passwordHash.startsWith(bcryptSha256Prefix)) {
+        const credentials = await hashPassword(password);
+        user.passwordSalt = credentials.salt;
+        user.passwordHash = credentials.hash;
+        await user.save();
       }
-      sessions.set(token, { userId: user._id, expiresAt: Date.now() + sessionLifetimeMs });
-      setSessionCookie(res, token, Math.floor(sessionLifetimeMs / 1000));
-      res.json(publicUser(user));
+      res.json(await createLoginResponse(res, user, getDeviceName(req)));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/refresh', async (req, res, next) => {
+    try {
+      if (!isMongoConnected()) {
+        return res.status(503).json({ error: 'MongoDB chưa kết nối. Không thể làm mới token.' });
+      }
+      const oldToken = typeof req.body?.refresh_token === 'string'
+        ? req.body.refresh_token
+        : readCookie(req, refreshCookie);
+      if (!oldToken || oldToken.length > 256) {
+        setRefreshCookie(res, '', 0);
+        return res.status(401).json({ error: 'Refresh token không hợp lệ hoặc đã hết hạn.' });
+      }
+
+      const now = new Date();
+      const oldHash = hashOpaqueToken(oldToken);
+      const previous = await RefreshToken.findOne({ tokenHash: oldHash }).select('+tokenHash');
+      if (!previous) {
+        setRefreshCookie(res, '', 0);
+        return res.status(401).json({ error: 'Refresh token không hợp lệ hoặc đã hết hạn.' });
+      }
+      if (previous.revokedAt) {
+        await RefreshToken.updateMany(
+          { familyId: previous.familyId, revokedAt: null },
+          { $set: { revokedAt: now } },
+        );
+        setRefreshCookie(res, '', 0);
+        return res.status(401).json({ error: 'Refresh token đã được sử dụng hoặc bị thu hồi.' });
+      }
+      if (previous.expiresAt <= now) {
+        previous.revokedAt = now;
+        await previous.save();
+        setRefreshCookie(res, '', 0);
+        return res.status(401).json({ error: 'Refresh token không hợp lệ hoặc đã hết hạn.' });
+      }
+
+      const user = await User.findById(previous.userId);
+      if (!user || !user.isActive) {
+        await RefreshToken.updateMany(
+          { familyId: previous.familyId, revokedAt: null },
+          { $set: { revokedAt: now } },
+        );
+        setRefreshCookie(res, '', 0);
+        return res.status(401).json({ error: 'Tài khoản không còn hoạt động.' });
+      }
+
+      const nextRefresh = await createRefreshToken(user._id, previous.familyId);
+      const rotated = await RefreshToken.findOneAndUpdate(
+        { _id: previous._id, revokedAt: null, expiresAt: { $gt: now } },
+        { $set: { revokedAt: now, replacedBy: hashOpaqueToken(nextRefresh.token) } },
+        { new: true },
+      );
+      if (!rotated) {
+        await RefreshToken.deleteOne({ tokenHash: hashOpaqueToken(nextRefresh.token) });
+        const latest = await RefreshToken.findById(previous._id);
+        if (latest?.revokedAt) {
+          await RefreshToken.updateMany(
+            { familyId: previous.familyId, revokedAt: null },
+            { $set: { revokedAt: new Date() } },
+          );
+        }
+        setRefreshCookie(res, '', 0);
+        return res.status(401).json({ error: 'Refresh token đã được sử dụng hoặc hết hạn.' });
+      }
+
+      res.json(tokenResponse(
+        res,
+        user,
+        createAccessToken(user, previous.familyId, getDeviceName(req)),
+        nextRefresh.token,
+      ));
     } catch (error) {
       next(error);
     }
@@ -282,22 +528,67 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
       user.passwordResetExpiresAt = null;
       user.passwordResetRequestedAt = null;
       user.passwordResetAttempts = 0;
+      user.tokenVersion = (user.tokenVersion ?? 0) + 1;
       await user.save();
 
-      for (const [token, session] of sessions) {
-        if (String(session.userId) === String(user._id)) sessions.delete(token);
-      }
+      await revokeUserRefreshTokens(user._id);
       res.json({ message: 'Đã đặt lại mật khẩu. Hãy đăng nhập bằng mật khẩu mới.' });
     } catch (error) {
       next(error);
     }
   });
 
-  router.post('/logout', (req, res) => {
-    const token = readSessionToken(req);
-    if (token) sessions.delete(token);
-    setSessionCookie(res, '', 0);
-    res.status(204).end();
+  router.post('/logout', async (req, res, next) => {
+    try {
+      if (isMongoConnected()) {
+        const refreshToken = typeof req.body?.refresh_token === 'string'
+          ? req.body.refresh_token
+          : readCookie(req, refreshCookie);
+        if (refreshToken) {
+          const record = await RefreshToken.findOne({
+            tokenHash: hashOpaqueToken(refreshToken),
+          }).select('+tokenHash');
+          if (record) {
+            await RefreshToken.updateMany(
+              { familyId: record.familyId, revokedAt: null },
+              { $set: { revokedAt: new Date() } },
+            );
+          }
+        }
+
+        const accessToken = readBearerToken(req);
+        if (accessToken) {
+          try {
+            const claims = tokenService.verifyAccessToken(accessToken);
+            if (claims.jti && claims.sub && claims.exp) {
+              if (claims.sid) {
+                await RefreshToken.updateMany(
+                  { familyId: claims.sid, revokedAt: null },
+                  { $set: { revokedAt: new Date() } },
+                );
+              }
+              await RevokedAccessToken.updateOne(
+                { jti: claims.jti },
+                {
+                  $setOnInsert: {
+                    userId: claims.sub,
+                    expiresAt: new Date(claims.exp * 1000),
+                  },
+                },
+                { upsert: true },
+              );
+            }
+          } catch (error) {
+            if (error.name !== 'TokenExpiredError' && error.name !== 'JsonWebTokenError' &&
+              error.name !== 'NotBeforeError') throw error;
+          }
+        }
+      }
+      setRefreshCookie(res, '', 0);
+      res.status(204).end();
+    } catch (error) {
+      next(error);
+    }
   });
 
   router.get('/me', authenticate, async (req, res, next) => {
@@ -338,16 +629,16 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
         const credentials = await hashPassword(password);
         user.passwordSalt = credentials.salt;
         user.passwordHash = credentials.hash;
+        user.tokenVersion = (user.tokenVersion ?? 0) + 1;
       } else if (req.body?.currentPassword !== undefined && req.body.currentPassword !== '') {
         return res.status(400).json({ error: 'Nhập mật khẩu mới để xác nhận đổi mật khẩu.' });
       }
 
       await user.save();
       if (passwordInput) {
-        const currentToken = readSessionToken(req);
-        for (const [token, session] of sessions) {
-          if (String(session.userId) === String(user._id) && token !== currentToken) sessions.delete(token);
-        }
+        await revokeUserRefreshTokens(user._id);
+        res.json(await createLoginResponse(res, user, getDeviceName(req)));
+        return;
       }
       res.json(publicUser(user));
     } catch (error) {
@@ -431,17 +722,18 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
       user.username = username;
       user.usernameLower = username.toLowerCase();
       user.email = email;
+      const credentialsChanged = role !== user.role || isActive !== user.isActive || Boolean(password);
       if (password) {
         const credentials = await hashPassword(password);
         user.passwordSalt = credentials.salt;
         user.passwordHash = credentials.hash;
       }
+      if (credentialsChanged) user.tokenVersion = (user.tokenVersion ?? 0) + 1;
       await user.save();
-      if (password) {
-        const currentToken = readSessionToken(req);
-        for (const [token, session] of sessions) {
-          if (String(session.userId) === String(user._id) && token !== currentToken) sessions.delete(token);
-        }
+      if (credentialsChanged) await revokeUserRefreshTokens(user._id);
+      if (credentialsChanged && String(user._id) === req.user.id && isActive) {
+        res.json(await createLoginResponse(res, user, getDeviceName(req)));
+        return;
       }
       res.json(publicUser(user));
     } catch (error) {
@@ -471,10 +763,8 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
       }
 
       if (onUserDeleted) await onUserDeleted(String(user._id));
+      await revokeUserRefreshTokens(user._id);
       await User.deleteOne({ _id: user._id });
-      for (const [token, session] of sessions) {
-        if (String(session.userId) === String(user._id)) sessions.delete(token);
-      }
       res.status(204).end();
     } catch (error) {
       next(error);
@@ -485,6 +775,9 @@ export function createAuthRouter({ isMongoConnected, onUserDeleted, getMailer })
     router,
     authenticate,
     requireAdmin,
+    authenticateAgent,
+    issueAgentAccessToken,
+    tokenService,
     async bootstrapAdmin() {
       await User.updateMany({ role: { $exists: false } }, { $set: { role: 'user' } });
       await User.updateMany({ isActive: { $exists: false } }, { $set: { isActive: true } });

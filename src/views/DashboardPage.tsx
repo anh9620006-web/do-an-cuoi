@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Clock3,
+  Gauge,
   HeartPulse,
   ShieldCheck,
 } from 'lucide-react';
@@ -44,6 +45,8 @@ export default function DashboardPage({
       seenOngoingMonitorIds.add(incident.monitorId);
       return true;
     });
+  const earlyWarnings = monitors.filter((monitor) =>
+    monitor.enabled && (monitor.status === 'SLOW' || monitor.status === 'DOWN'));
 
   return (
     <>
@@ -54,12 +57,52 @@ export default function DashboardPage({
         <MetricCard icon={<Clock3 size={17} />} label={t('THỜI GIAN KHÔI PHỤC TB')} value={formatDuration(report.summary.meanRecoveryTimeMs, language)} note={t('Các sự cố đã xử lý')} color="purple" />
       </section>
 
+      <section className={tw('panel early-warning-panel')} aria-labelledby="early-warning-title">
+        <div className={tw('panel-heading')}>
+          <div>
+            <h2 id="early-warning-title">{t('Cảnh báo sớm')}</h2>
+            <p>{t('Phát hiện dựa trên trạng thái website và thời gian phản hồi mới nhất.')}</p>
+          </div>
+          <span className={tw('panel-icon warning-icon')}><Gauge size={17} /></span>
+        </div>
+        {earlyWarnings.length === 0 ? (
+          <div className={tw('early-warning-empty')}>
+            <ShieldCheck size={16} />
+            <span>{t('Chưa phát hiện website chậm hoặc mất kết nối.')}</span>
+          </div>
+        ) : (
+          <div className={tw('early-warning-list')}>
+            {earlyWarnings.map((monitor) => {
+              const isDown = monitor.status === 'DOWN';
+              return (
+                <article key={monitor.id} className={tw(`early-warning-item ${isDown ? 'warning-down' : 'warning-slow'}`)}>
+                  <span className={tw('warning-status-dot')} />
+                  <div className={tw('early-warning-content')}>
+                    <strong>{monitor.name}</strong>
+                    <span>{t(isDown ? 'Website đang mất kết nối.' : 'Thời gian phản hồi vượt ngưỡng cảnh báo.')}</span>
+                    {monitor.lastError && <small>{monitor.lastError}</small>}
+                  </div>
+                  <div className={tw('early-warning-metric')}>
+                    <strong>{formatMs(monitor.lastResponseTimeMs)}</strong>
+                    {!isDown && <small>{t('Ngưỡng')} {formatMs(monitor.slowThresholdMs)}</small>}
+                  </div>
+                  <button type="button" className={tw('text-button')} onClick={() => setPage('incidents')}>
+                    {t('Xem sự cố')} <ArrowRight size={14} />
+                  </button>
+                </article>
+              );
+            })}
+          </div>
+        )}
+        <p className={tw('early-warning-note')}>{t('Chưa thu thập chỉ số RAM hoặc lượng đăng nhập/lưu lượng truy cập; cần tích hợp giám sát máy chủ và ứng dụng để cảnh báo các ngưỡng này.')}</p>
+      </section>
+
       <section className={tw('monitor-status-strip')} aria-label={t('Số lượng website theo trạng thái')}>
         <div><span className={tw('strip-total')}>{monitors.filter((monitor) => monitor.enabled).length}</span><span>{t('website theo dõi')}</span></div>
         <div><i className={tw('legend-dot legend-green')} /> <b>{report.summary.up}</b> UP</div>
         <div><i className={tw('legend-dot legend-amber')} /> <b>{report.summary.slow}</b> SLOW</div>
         <div><i className={tw('legend-dot legend-red')} /> <b>{report.summary.down}</b> DOWN</div>
-        <div className={tw('strip-paused')}>{monitors.filter((monitor) => !monitor.enabled).length} {t('đã tạm dừng')}</div>
+        <div className={tw('strip-paused')}>{monitors.filter((monitor) => !monitor.enabled).length} {t('Đã tạm dừng')}</div>
       </section>
 
       <section className={tw('chart-grid')}>

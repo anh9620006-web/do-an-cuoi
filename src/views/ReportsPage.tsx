@@ -7,11 +7,14 @@ import {
   ExternalLink,
   Search,
   ShieldCheck,
+  ChevronDown,
+  Wrench,
 } from 'lucide-react';
-import { MetricCard, PanelHeading } from '../components/dashboard-widgets';
+import { DiagnosisPanel, LoadingRow, MetricCard, PanelHeading } from '../components/dashboard-widgets';
 import { PerformanceChart, StatusBadge } from '../components/charts';
-import { formatDuration, formatMs, formatPercent } from '../utils/format';
+import { formatDate, formatDuration, formatMs, formatPercent } from '../utils/format';
 import { rangeLabels } from '../utils/report';
+import type { Incident } from '../types/monitor';
 import type { ReportsPageProps } from './types';
 import { tw } from './tailwind';
 import { useLanguage } from '../i18n';
@@ -22,11 +25,17 @@ export default function ReportsPage({
   report,
   selectedReport,
   monitors,
+  incidents,
+  loading,
   monitorFilter,
   setMonitorFilter,
   exportCsv,
 }: ReportsPageProps) {
   const { t, language } = useLanguage();
+  const reportIncidents = incidents
+    .filter((incident) => !monitorFilter || incident.monitorId === monitorFilter)
+    .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+
   return (
     <>
       <div className={tw('report-filter-row')}>
@@ -50,6 +59,28 @@ export default function ReportsPage({
       <section className={tw('panel chart-panel report-chart')}>
         <div className={tw('panel-heading')}><div><h2>{t('Thời gian phản hồi theo thời gian')}</h2><p>{t('Chỉ tính các lượt kiểm tra phản hồi thành công')}</p></div></div>
         <PerformanceChart data={report.series} range={range} />
+      </section>
+
+      <section className={tw('panel incident-report-panel')}>
+        <PanelHeading
+          title={t('Nhật ký sự cố')}
+          subtitle={`${reportIncidents.length} ${t('sự cố trong')} ${t(rangeLabels[range]).toLowerCase()} · ${t('Chọn một sự kiện để xem thời điểm và hướng khắc phục')}`}
+        />
+        {loading ? (
+          <LoadingRow />
+        ) : reportIncidents.length === 0 ? (
+          <div className={tw('empty-state report-incidents-empty')}>
+            <ShieldCheck size={27} />
+            <h3>{t('Chưa ghi nhận sự cố')}</h3>
+            <p>{t('Các website được theo dõi chưa ghi nhận sự cố trong khoảng thời gian này.')}</p>
+          </div>
+        ) : (
+          <div className={tw('incident-report-list')}>
+            {reportIncidents.map((incident) => (
+              <IncidentReportItem key={incident.id} incident={incident} language={language} />
+            ))}
+          </div>
+        )}
       </section>
 
       <section className={tw('panel table-panel')}>
@@ -81,5 +112,42 @@ export default function ReportsPage({
         )}
       </section>
     </>
+  );
+}
+
+function IncidentReportItem({ incident, language }: { incident: Incident; language: 'vi' | 'en' }) {
+  const { t } = useLanguage();
+  const isOpen = incident.status === 'OPEN';
+  const startedAt = new Date(incident.startedAt).getTime();
+  const endedAt = incident.resolvedAt ? new Date(incident.resolvedAt).getTime() : Date.now();
+  const durationMs = incident.durationMs ?? Math.max(0, endedAt - startedAt);
+  const hasRecommendedActions = Boolean(incident.diagnosis?.recommendedActions.length);
+
+  return (
+    <details className={tw(`incident-report-item ${isOpen ? 'incident-report-open' : ''}`)}>
+      <summary className={tw('incident-report-summary')}>
+        <span className={tw(`incident-report-indicator ${isOpen ? 'report-indicator-open' : 'report-indicator-resolved'}`)} />
+        <span className={tw('incident-report-name')}>
+          <strong>{incident.monitorName}</strong>
+          <small>{t('Bắt đầu')} · {formatDate(incident.startedAt, language)}</small>
+        </span>
+        <span className={tw(`incident-report-status ${isOpen ? 'report-status-open' : 'report-status-resolved'}`)}>
+          {t(isOpen ? 'ĐANG DIỄN RA' : 'ĐÃ KHÔI PHỤC')}
+        </span>
+        <ChevronDown size={16} className={tw('incident-report-chevron')} aria-hidden="true" />
+      </summary>
+      <div className={tw('incident-report-details')}>
+        <dl className={tw('incident-report-times')}>
+          <div><dt>{t('Bắt đầu')}</dt><dd>{formatDate(incident.startedAt, language)}</dd></div>
+          <div><dt>{t('Khôi phục')}</dt><dd>{incident.resolvedAt ? formatDate(incident.resolvedAt, language) : t('Chưa khôi phục')}</dd></div>
+          <div><dt>{t('Thời gian gián đoạn')}</dt><dd>{formatDuration(durationMs, language)}</dd></div>
+        </dl>
+        <div className={tw('incident-report-remediation-heading')}><Wrench size={14} /><strong>{t('Hướng khắc phục')}</strong></div>
+        <DiagnosisPanel diagnosis={incident.diagnosis} compact />
+        {!hasRecommendedActions && (
+          <p className={tw('incident-report-fallback')}>{t('Chưa có hướng khắc phục tự động cho sự cố này. Kiểm tra log máy chủ và kết nối, sau đó chạy kiểm tra lại.')}</p>
+        )}
+      </div>
+    </details>
   );
 }

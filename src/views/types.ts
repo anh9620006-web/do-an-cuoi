@@ -105,6 +105,8 @@ export type ReportsPageProps = Pick<
   | 'report'
   | 'selectedReport'
   | 'monitors'
+  | 'incidents'
+  | 'loading'
   | 'monitorFilter'
   | 'setMonitorFilter'
   | 'exportCsv'

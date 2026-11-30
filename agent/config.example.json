@@ -1,0 +1,13 @@
+{
+  "agent_id": "ubuntu-agent-001",
+  "log_token": "replace-with-log-token-from-admin-api",
+  "auth_url": "https://your-backend.example.com/api/agent/auth",
+  "server_host": "172.17.0.1",
+  "server_port": 5001,
+  "heartbeat_seconds": 30,
+  "collect_seconds": 30,
+  "log_paths": [
+    "/var/log/syslog",
+    "/var/log/application.log"
+  ]
+}
